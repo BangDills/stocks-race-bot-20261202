@@ -14,16 +14,18 @@ const MAX_SLIP_BPS = 10_000;
 const closes = new Map<string, bigint[]>();
 let symbols: string[] = [];
 // Targets whose buys wait for the sells of the previous reply to settle.
-let pendingTargets: string[] | null = null;
+let queuedTargets: string[] | null = null;
 // qty = value * 10^(qty_scale + price_scale) / (price * 10^quote_scale), precomputed per symbol.
 const qtyMul = new Map<string, bigint>();
 const qtyDiv = new Map<string, bigint>();
 
 // a's LOOKBACK return beats b's iff a.seq * b.seq-300 > b.seq * a.seq-300: exact, no division.
-function better(a: string, b: string, seq: number): boolean {
+function rank(a: string, b: string, seq: number): number {
   const ca = closes.get(a)!;
   const cb = closes.get(b)!;
-  return ca[seq] * cb[seq - LOOKBACK] > cb[seq] * ca[seq - LOOKBACK];
+  const left = ca[seq] * cb[seq - LOOKBACK];
+  const right = cb[seq] * ca[seq - LOOKBACK];
+  return left > right ? -1 : left < right ? 1 : 0;
 }
 
 function targets(state: BarsState): string[] {
@@ -32,7 +34,7 @@ function targets(state: BarsState): string[] {
     const c = closes.get(s)!;
     return c[seq] > c[seq - LOOKBACK]; // momentum only: nothing that fell over the window
   });
-  up.sort((a, b) => (better(a, b, seq) ? -1 : better(b, a, seq) ? 1 : 0));
+  up.sort((a, b) => rank(a, b, seq));
   return up.slice(0, TOP_N);
 }
 
@@ -87,10 +89,10 @@ await runBars({
 
     const value = targetValue(state);
     const orders: OrderInput[] = [];
-    if (pendingTargets !== null) {
+    if (queuedTargets !== null) {
       // The previous reply's sells filled at this bar's open, so state.cash is real now.
-      orders.push(...buyOrders(state, pendingTargets, value));
-      pendingTargets = null;
+      orders.push(...buyOrders(state, queuedTargets, value));
+      queuedTargets = null;
     }
 
     if (state.seq >= LOOKBACK && state.seq % REBALANCE === 0) {
@@ -104,12 +106,13 @@ await runBars({
         const keep = pick.includes(s) ? qtyFor(state, s, value, price) : 0n;
         if (p.qty <= keep) continue;
         const qty = p.qty - keep;
-        if (state.value(s, qty, price) < minNotional) continue; // dust: not worth a fee
+        // A partial trim has to clear min_notional; emptying the position is exempt from it.
+        if (keep > 0n && state.value(s, qty, price) < minNotional) continue;
         orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIP_BPS });
         sold = true;
       }
       // Sell-first: when sells are sent the buys wait for the cash they raise.
-      if (sold) pendingTargets = pick;
+      if (sold) queuedTargets = pick;
       else orders.push(...buyOrders(state, pick, value));
     }
 
